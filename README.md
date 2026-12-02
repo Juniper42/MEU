@@ -1,25 +1,27 @@
-# Lightweight Graph Unlearning via Attribution-Energy Subspace Projection
+# Memory-Efficient Unlearning of Graph Neural Networks via Energy Subspace Projection
 
 ## Abstract
 
-Graph unlearning aims to remove the influence of specific nodes or edges from a trained graph neural network (GNN) without retraining it from scratch. As training data may become outdated, inaccurate, or privacy-sensitive, graph unlearning has attracted increasing attention. However, many existing methods update trained model weights shared across all nodes or insert learnable networks to revise graph embeddings, which can lead to substantial memory consumption on large-scale graphs. To address this issue, we propose \textbf{Light}weight \textbf{G}raph \textbf{U}nlearning (\textbf{LightGU}), a memory-efficient framework that confines the unlearning to a compact subspace within each GNN layer, thereby lowering the memory cost of unlearning. Our key insight is that the removed data affects each layer primarily along a few dominant directions, and that this influence is unevenly distributed across layers. Accordingly, we leverage the removed data's \emph{attribution energy} as a computationally inexpensive signal that helps locate these directions and size the per-layer correction. Guided by this signal, we design the \textbf{Attribution-Energy Subspace Eraser} (AESE), a parameter-efficient module attached to each layer that derives a per-layer influence subspace from the removed data, adaptively sizes this subspace and modulates the update magnitude according to the layerwise attribution energy, and confines the correction within it. While keeping the trained GNN frozen, LightGU updates the erasers along directions orthogonal to the retained-data subspace, steering the correction toward the unlearning objective while causing minimal interference with the representations of retained data. On five datasets of varying scale (up to 114 million edges), LightGU achieves the lowest cumulative memory load in most settings and reduces peak GPU memory by more than 70\% in the profiled large-scale setting, while achieving MI-AUC values close to retraining.
+Existing graph unlearning methods remove the influence of specified data from trained graph neural networks (GNNs) through sub-model updates, second-order influence estimation, or auxiliary modules, incurring substantial memory overhead from gradient storage, optimizer states, Hessian-related computations, and multi-hop neighborhood expansion. Yet they overlook how this influence varies across GNN layers. Comparing gradients of the original GNN and its counterpart retrained without the forgotten data reveals layer-wise heterogeneity in gradient discrepancy. We define each layer's attribution energy as the squared Frobenius norm of its gradient discrepancy and find that it varies substantially across layers. Moreover, in most layers, a few leading singular components capture most of the discrepancy energy. Motivated by these observations, we propose Memory-Efficient Unlearning of Graph Neural Networks (MEU) via Energy Subspace Projection. MEU samples an affected subgraph to limit multi-hop neighborhood expansion and introduces an Attribution-Energy Subspace Eraser (AESE) at each layer. Each AESE confines the correction to a low-dimensional subspace spanned by the dominant gradient directions of the layer and adapts the subspace dimension and correction magnitude to the attribution energy of the layer. MEU freezes the original trained GNN, optimizes only the AESE coefficients, and projects the coefficient updates onto the orthogonal complement of the dominant retained-data gradient directions to reduce interference with retained data. The learned corrections are then merged into the original GNN. Across four GNN backbones and five datasets with up to 114 million edges, MEU achieves the lowest cumulative memory consumption in most settings while maintaining competitive model utility and unlearning effectiveness. It also reduces peak GPU memory on Reddit with GAT by 47.5% relative to ETR, the baseline with the lowest peak memory.
 
 ## Setup and Installation
 
-1. **Create a conda environment**:
+1. Create a conda environment:
     ```bash
-    conda create -n raru python=3.10
-    conda activate raru
+    conda create -n meu python=3.10
+    conda activate meu
     ```
-2. **Install dependencies**:
+2. Install dependencies:
     ```bash
     pip install -r requirements.txt
     ```
 
 ## Quick Start
 
-Run the proposed method (LightGU) with GCN on DBLP:
+Run MEU with GCN on DBLP for edge unlearning and link prediction:
 
 ```bash
-python main.py --dataset DBLP --model GCN --unlearning_method LightGU --downstream_task link --unlearning_task edge --unlearning_ratio 0.1
+python main.py --dataset DBLP --model GCN --unlearning_method MEU --downstream_task link --unlearning_task edge --unlearning_ratio 0.1
 ```
+
+The affected-subgraph hop count defaults to the model depth. The default neighbor sample size is 100, the minimum AESE dimension is 4, and the retained gradients are estimated in batches of 32 samples. Use `--meu_k_hop`, `--meu_neighbor_sample_size`, `--meu_r_min`, `--meu_r_max`, and `--meu_retain_batch_size` to override these settings.

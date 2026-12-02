@@ -13,7 +13,8 @@ class Retrain:
         self.args = args
         self.device = device
 
-    def unlearn(self, original_model, unlearned_data, num_classes, num_features):
+    def unlearn(self, original_model, unlearned_data, num_classes, num_features,
+                unlearn_nodes=None, unlearn_edges=None):
         """Retrain model on unlearned data."""
         logger.info("Starting retraining...")
         start_time = time.time()

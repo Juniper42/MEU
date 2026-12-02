@@ -5,7 +5,7 @@ from .GIF import GIF
 from .IDEA import IDEA
 from .ETR import ETR
 from .MEGU import MEGU
-from .LightGU import LightGU, LightGUGNNModel
+from .MEU import MEU, MEUGNNModel
 
 __all__ = [
     'Retrain',
@@ -15,16 +15,12 @@ __all__ = [
     'IDEA',
     'ETR',
     'MEGU',
-    'LightGU',
-    'LightGUGNNModel',
+    'MEU',
+    'MEUGNNModel',
 ]
 
 
 def compute_adjusted_parameters(method_name, args, *, num_features, num_classes, trained_model=None):
-    """Dispatch to the right class and return its `ParameterBreakdown`.
-
-    New unlearning methods only need to add an entry here.
-    """
     registry = {
         'Retrain': Retrain,
         'GraphEraser': GraphEraser,
@@ -33,7 +29,7 @@ def compute_adjusted_parameters(method_name, args, *, num_features, num_classes,
         'IDEA': IDEA,
         'ETR': ETR,
         'MEGU': MEGU,
-        'LightGU': LightGU,
+        'MEU': MEU,
     }
     cls = registry.get(method_name)
     if cls is None:

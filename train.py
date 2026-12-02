@@ -64,11 +64,19 @@ def get_model(model_name, input_dim, hidden_dim, num_classes, args):
         raise ValueError(f"Unsupported model: {model_name}")
     
     if model_name == 'GAT':
-        return ModelClass(input_dim, hidden_dim, output_dim, 
-                         num_layers=args.num_layers, dropout=args.dropout, num_heads=args.num_heads)
-    else:
-        return ModelClass(input_dim, hidden_dim, output_dim, 
-                         num_layers=args.num_layers, dropout=args.dropout)
+        return ModelClass(
+            input_dim, hidden_dim, output_dim, num_layers=args.num_layers,
+            dropout=args.dropout, num_heads=args.num_heads,
+        )
+    if model_name == 'SGC':
+        return ModelClass(
+            input_dim, hidden_dim, output_dim, num_layers=args.num_layers,
+            dropout=args.dropout, K=args.num_layers,
+        )
+    return ModelClass(
+        input_dim, hidden_dim, output_dim,
+        num_layers=args.num_layers, dropout=args.dropout,
+    )
 
 
 def train_model(model, data, val_data, test_mask, args, train_mask=None):
