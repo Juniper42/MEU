@@ -13,7 +13,7 @@ class SGC(nn.Module):
         self.dropout = dropout
         self.K = K
         self.convs = nn.ModuleList([
-            SGConv(input_dim, output_dim, K=self.K, cached=True)
+            SGConv(input_dim, output_dim, K=self.K, cached=False)
         ])
 
     def forward(self, x, edge_index):

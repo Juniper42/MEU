@@ -2,7 +2,8 @@ import time
 import numpy as np
 import torch
 import torch.nn as nn
-from torch_geometric.utils import k_hop_subgraph
+import torch.nn.functional as F
+from torch_geometric.utils import k_hop_subgraph, negative_sampling
 from torch_geometric.data import Data
 from logger import get_logger
 from train import get_model
@@ -90,7 +91,8 @@ class ETR:
         self.device = device
         self.erase_ratio = float(args.etr_erase_ratio)
         self.lam = float(args.etr_lambda)
-        self.hops = int(args.etr_hops)
+        etr_hops = getattr(args, 'etr_hops', None)
+        self.hops = int(etr_hops) if etr_hops is not None else int(args.num_layers)
         self.label_smoothing = float(args.etr_label_smoothing)
 
     def zerolike_params_dict(self, model):
@@ -130,6 +132,37 @@ class ETR:
                 model.named_parameters(), grad_all.items(), grad_k.items(), grad_u.items()):
                 p.sub_(l * (ap - kp * i_num / num + up * i_num / num))
 
+    def _compute_loss(self, output, data, criterion, batch=False, batch_size=None, mapping=None):
+        if self.args.downstream_task == 'link':
+            pos_edges = data.edge_index.to(self.device)
+            if pos_edges.size(1) == 0:
+                return output.sum() * 0.0
+            neg_edges = negative_sampling(
+                pos_edges, num_nodes=data.num_nodes, num_neg_samples=pos_edges.size(1)
+            ).to(self.device)
+            edges = torch.cat([pos_edges, neg_edges], dim=1)
+            labels = torch.cat([
+                torch.ones(pos_edges.size(1), device=self.device),
+                torch.zeros(neg_edges.size(1), device=self.device),
+            ])
+            scores = (output[edges[0]] * output[edges[1]]).sum(dim=1)
+            return F.binary_cross_entropy_with_logits(scores, labels)
+
+        y = data.y.to(self.device)
+        if batch:
+            bs = batch_size if batch_size is not None else data.batch_size
+            tgt = mapping[:bs].to(self.device) if mapping is not None else torch.arange(bs, device=self.device)
+            logits = output[tgt]
+            targets = y[tgt]
+        else:
+            mask = data.train_mask.to(self.device)
+            logits = output[mask]
+            targets = y[mask]
+
+        if targets.ndim == 2:
+            return F.binary_cross_entropy_with_logits(logits, targets.float())
+        return criterion(logits, targets.long())
+
     def get_grad_and_info(self, model, data, optimizer, criterion, batch=False, batch_size=None, mapping=None):
         model.train()
         param_grad = self.zerolike_params_dict(model)
@@ -137,17 +170,9 @@ class ETR:
         optimizer.zero_grad()
         x = data.x.to(self.device) if isinstance(data.x, torch.Tensor) else data.x
         output = model(x, data.edge_index.to(self.device))
-        if batch:
-            bs = batch_size if batch_size is not None else data.batch_size
-            tgt = mapping[:bs].to(self.device) if mapping is not None else None
-            if tgt is not None and data.y is not None:
-                loss = criterion(output[tgt], data.y.to(self.device)[tgt])
-            else:
-                tgt = torch.arange(bs, device=self.device)
-                loss = criterion(output[tgt], data.y.to(self.device)[tgt])
-        else:
-            y = data.y.to(self.device)
-            loss = criterion(output[data.train_mask.to(self.device)], y[data.train_mask.to(self.device)])
+        loss = self._compute_loss(
+            output, data, criterion, batch=batch, batch_size=batch_size, mapping=mapping
+        )
         loss.backward()
         for (_, p), (_, imp), (_, imp2) in zip(model.named_parameters(), param_grad.items(), param_imp.items()):
             if p.grad is not None:
@@ -155,7 +180,9 @@ class ETR:
                 imp2.data += p.grad.data.clone().pow(2)
         return param_grad, param_imp
 
-    def unlearn(self, original_model, original_data, num_classes, num_features, unlearn_nodes=None, unlearn_edges=None):
+    def unlearn(self, original_model, original_data, num_classes, num_features,
+                unlearn_nodes=None, unlearn_edges=None, unlearned_data=None,
+                stage_callback=None):
         device = self.device
         original_model = original_model.to(device)
         original_data = original_data.to(device)
@@ -172,11 +199,29 @@ class ETR:
 
         dataset_train = _get_dataset_train(original_data)
         get_hops = self.hops if unlearn_task == 'node' else 1
-        influenced_nodes = _get_influence_nodes(unlearn_nodes_np, dataset_train.edge_index, hops=get_hops, unlearn_task=unlearn_task)
+        influenced_nodes = _get_influence_nodes(
+            unlearn_nodes_np, dataset_train.edge_index, hops=get_hops, unlearn_task=unlearn_task
+        )
 
-        dataset_train_unlearned = Data(x=data.x, edge_index=_update_edge_index_unlearn(
-            dataset_train.edge_index.cpu().numpy(), unlearn_nodes_np, unlearn_task=unlearn_task),
-            y=data.y, train_mask=data.train_mask, test_mask=data.test_mask, num_nodes=data.num_nodes)
+        if unlearned_data is not None:
+            unlearned_edge_index = _filter_edge_index(
+                unlearned_data.edge_index, dataset_train.train_indices, reindex=False
+            )
+            if unlearned_edge_index.shape[1] == 0:
+                unlearned_edge_index = torch.tensor([[1, 2], [2, 1]])
+        else:
+            unlearned_edge_index = _update_edge_index_unlearn(
+                dataset_train.edge_index.cpu().numpy(), unlearn_nodes_np, unlearn_task=unlearn_task
+            )
+
+        dataset_train_unlearned = Data(
+            x=original_data.x,
+            edge_index=unlearned_edge_index,
+            y=getattr(original_data, 'y', None),
+            train_mask=original_data.train_mask.clone(),
+            test_mask=original_data.test_mask.clone(),
+            num_nodes=original_data.num_nodes,
+        )
         if unlearn_task == 'node':
             dataset_train_unlearned.train_mask[unlearn_nodes_np] = False
 
@@ -184,60 +229,118 @@ class ETR:
         influenced_subgraph = _get_subgraph(influenced_nodes, dataset_train, hops=self.hops)
         influenced_subgraph_unlearned = _get_subgraph(influenced_nodes, dataset_train_unlearned, hops=self.hops)
 
-        for ds in [unlearn_subgraph, influenced_subgraph, influenced_subgraph_unlearned, dataset_train, dataset_train_unlearned, original_data]:
+        for ds in [
+            unlearn_subgraph,
+            influenced_subgraph,
+            influenced_subgraph_unlearned,
+            dataset_train,
+            dataset_train_unlearned,
+            original_data,
+        ]:
             ds.to(device)
 
-        model_unlearn = get_model(self.args.model, num_features, self.args.hidden_dim, num_classes, self.args).to(device)
+        model_unlearn = get_model(
+            self.args.model, num_features, self.args.hidden_dim, num_classes, self.args
+        ).to(device)
         model_unlearn.load_state_dict(original_model.state_dict())
+        initial_params = [p.detach().clone() for p in model_unlearn.parameters()]
 
-        optimizer_u = torch.optim.Adam(model_unlearn.parameters(), lr=self.args.lr, weight_decay=self.args.weight_decay)
+        optimizer_u = torch.optim.Adam(
+            model_unlearn.parameters(), lr=self.args.lr, weight_decay=self.args.weight_decay
+        )
         criterion = nn.CrossEntropyLoss(label_smoothing=self.label_smoothing).to(device)
 
-        grad_ori_all, param_imp_all = self.get_grad_and_info(model_unlearn, dataset_train, optimizer_u, criterion)
+        # Sec. 5.4 (Table V): include Fisher estimation on G in request time and Load.
         start = time.time()
 
+        if stage_callback is not None:
+            stage_callback('start', 'Fisher on G')
+        grad_ori_all, param_imp_all = self.get_grad_and_info(
+            model_unlearn, dataset_train, optimizer_u, criterion
+        )
+        if stage_callback is not None:
+            stage_callback('end', 'Fisher on G')
+
+        if stage_callback is not None:
+            stage_callback('start', 'Erase')
         if unlearn_task == 'node':
             grad_ori_f, param_imp_unlearn = self.get_grad_and_info(
                 model_unlearn, unlearn_subgraph, optimizer_u, criterion, batch=True,
-                batch_size=unlearn_subgraph.batch_size, mapping=unlearn_subgraph.mapping)
+                batch_size=unlearn_subgraph.batch_size, mapping=unlearn_subgraph.mapping
+            )
         else:
             grad_ori_f = param_imp_unlearn = None
 
         grad_ori_k, param_imp_influence = self.get_grad_and_info(
             model_unlearn, influenced_subgraph, optimizer_u, criterion, batch=True,
-            batch_size=influenced_subgraph.batch_size, mapping=influenced_subgraph.mapping)
+            batch_size=influenced_subgraph.batch_size, mapping=influenced_subgraph.mapping
+        )
 
         if unlearn_task == 'node':
-            self.modify_weight(model_unlearn, param_imp_all, param_imp_unlearn, param_imp_influence, self.erase_ratio)
+            self.modify_weight(
+                model_unlearn, param_imp_all, param_imp_unlearn, param_imp_influence, self.erase_ratio
+            )
         else:
-            self.modify_weight_ef(model_unlearn, param_imp_all, param_imp_influence, self.erase_ratio)
+            self.modify_weight_ef(
+                model_unlearn, param_imp_all, param_imp_influence, self.erase_ratio
+            )
+        if stage_callback is not None:
+            stage_callback('end', 'Erase')
 
+        if stage_callback is not None:
+            stage_callback('start', 'Rectify')
         grad_u, _ = self.get_grad_and_info(
             model_unlearn, influenced_subgraph_unlearned, optimizer_u, criterion, batch=True,
-            batch_size=influenced_subgraph_unlearned.batch_size, mapping=influenced_subgraph_unlearned.mapping)
+            batch_size=influenced_subgraph_unlearned.batch_size,
+            mapping=influenced_subgraph_unlearned.mapping,
+        )
 
         if unlearn_task == 'node':
-            self.modify_weight2(model_unlearn, grad_ori_all, grad_ori_f, grad_ori_k, grad_u, self.lam,
-                              u_num=len(unlearn_nodes_np), i_num=len(influenced_nodes),
-                              num=int(dataset_train.train_mask.sum().item()))
+            self.modify_weight2(
+                model_unlearn, grad_ori_all, grad_ori_f, grad_ori_k, grad_u, self.lam,
+                u_num=len(unlearn_nodes_np), i_num=len(influenced_nodes),
+                num=int(dataset_train.train_mask.sum().item()),
+            )
         else:
-            self.modify_weight2_ef(model_unlearn, grad_ori_all, grad_ori_k, grad_u, self.lam,
-                                  i_num=len(influenced_nodes), num=int(dataset_train.train_mask.sum().item()))
+            self.modify_weight2_ef(
+                model_unlearn, grad_ori_all, grad_ori_k, grad_u, self.lam,
+                i_num=len(influenced_nodes), num=int(dataset_train.train_mask.sum().item()),
+            )
+        if stage_callback is not None:
+            stage_callback('end', 'Rectify')
 
         end = time.time()
-        for var in [grad_ori_all, grad_ori_k, grad_u, grad_ori_f, param_imp_all, param_imp_influence, param_imp_unlearn]:
+
+        with torch.no_grad():
+            modified_count = sum(
+                int((p.detach() != p0).sum().item())
+                for p, p0 in zip(model_unlearn.parameters(), initial_params)
+            )
+        self.args._etr_actual_adjusted_params = modified_count
+
+        for var in [
+            grad_ori_all, grad_ori_k, grad_u, grad_ori_f,
+            param_imp_all, param_imp_influence, param_imp_unlearn, initial_params,
+        ]:
             if var is not None:
                 del var
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
         unlearn_time = end - start
-        logger.info(f"ETR completed in {unlearn_time:.4f}s (task={unlearn_task}, |Df|={len(unlearn_nodes_np)}, |Dk|={len(influenced_nodes)})")
+        logger.info(
+            f"ETR completed in {unlearn_time:.4f}s "
+            f"(task={unlearn_task}, |Df|={len(unlearn_nodes_np)}, |Dk|={len(influenced_nodes)}, "
+            f"adjusted_params={modified_count:,})"
+        )
         return model_unlearn, unlearn_time
 
     @staticmethod
     def count_adjusted_parameters(args, *, num_features, num_classes, trained_model=None):
-        """ETR's erase+rectify edits every parameter of the base model."""
+        """Return the number of parameters edited by ETR (Table III)."""
+        actual = getattr(args, '_etr_actual_adjusted_params', None)
+        if actual is not None:
+            return ParameterBreakdown('ETR', base_params=actual)
         base = trained_model if trained_model is not None else get_model(
             args.model, num_features, args.hidden_dim, num_classes, args
         )

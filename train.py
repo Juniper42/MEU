@@ -173,7 +173,12 @@ def load_model(model, model_path, device):
 
 def get_model_path(args):
     """Generate model checkpoint path."""
-    filename = f"{args.model}_{args.dataset}_{args.hidden_dim}_{args.lr}_{args.dropout}_{args.downstream_task}.pth"
+    sub_ratio = getattr(args, 'subgraph_ratio', 1.0)
+    sub_suffix = f"_sub{sub_ratio}" if sub_ratio is not None and sub_ratio < 1.0 else ""
+    filename = (
+        f"{args.model}_{args.dataset}_L{args.num_layers}_{args.hidden_dim}_"
+        f"{args.lr}_{args.dropout}_{args.downstream_task}_seed{args.seed}{sub_suffix}.pth"
+    )
     return os.path.join(args.cache_dir, filename)
 
 

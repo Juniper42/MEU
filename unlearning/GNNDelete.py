@@ -8,6 +8,8 @@ from logger import get_logger
 from data_loader import negative_sampling
 from utils import ParameterBreakdown, count_model_parameters
 
+logger = get_logger(__name__)
+
 
 def _del_operator_param_count(out_dim: int) -> int:
     """A `DelOperator` is an MLP `Linear(d, d) -> ReLU -> Linear(d, d)`.
@@ -181,9 +183,11 @@ class GNNDelete:
         if nodes_to_unlearn_from.numel() == 0:
             neighborhood_nodes_subset = torch.tensor([], dtype=torch.long, device=self.device)
         else:
+            gnndelete_hops = getattr(self.args, 'gnndelete_hops', None)
+            num_hops = int(gnndelete_hops) if gnndelete_hops is not None else int(self.args.num_layers)
             neighborhood_nodes_subset, _, _, _ = k_hop_subgraph(
-                node_idx=nodes_to_unlearn_from, 
-                num_hops=2, 
+                node_idx=nodes_to_unlearn_from,
+                num_hops=num_hops,
                 edge_index=edge_index,
                 relabel_nodes=False,
                 num_nodes=x.size(0)

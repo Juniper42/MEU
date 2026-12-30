@@ -248,3 +248,139 @@ class MemoryTracker:
                 row.append('GB·s')
                 writer.writerow(row)
         return output_path
+
+
+class StageMemoryProfiler:
+    """Aggregates stage-wise Time, Peak Memory, Load, and Method Load (Table V)."""
+
+    def __init__(self):
+        self.runs = {}  # method -> list of stage_rows lists
+        self.floors = []
+
+    def add_run(self, method_name: str, stage_rows: list, floor_gb: float = 0.0) -> None:
+        self.runs.setdefault(method_name, []).append(stage_rows)
+        self.floors.append(float(floor_gb))
+
+    def average_floor_gb(self) -> float:
+        return sum(self.floors) / len(self.floors) if self.floors else 0.0
+
+    def get_averaged_rows(self) -> list:
+        """Return averaged per-(method, stage) rows across all recorded runs."""
+        averaged = []
+        for method_name, method_runs in self.runs.items():
+            if not method_runs:
+                continue
+            stage_names = [row['stage'] for row in method_runs[0]]
+            for idx, stage_name in enumerate(stage_names):
+                matching = [
+                    run[idx] for run in method_runs
+                    if idx < len(run) and run[idx]['stage'] == stage_name
+                ]
+                count = max(1, len(matching))
+                averaged.append({
+                    'method': method_name,
+                    'stage': stage_name,
+                    'time_s': sum(r['time_s'] for r in matching) / count,
+                    'peak_memory_gb': sum(r['peak_memory_gb'] for r in matching) / count,
+                    'load_gb_s': sum(r['load_gb_s'] for r in matching) / count,
+                    'method_load_gb_s': sum(r['method_load_gb_s'] for r in matching) / count,
+                })
+        return averaged
+
+    def format_output(self) -> str:
+        rows = self.get_averaged_rows()
+        lines = [
+            "",
+            "=" * 92,
+            f"Stage-wise Memory Profile (Shared Floor M_0 = {self.average_floor_gb():.2f} GB)",
+            "=" * 92,
+            f"{'Method':<10} {'Stage':<18} {'Time (s)':>12} {'Memory (GB)':>14} "
+            f"{'Load (GB·s)':>14} {'Method Load':>14}",
+            "-" * 92,
+        ]
+        prev_method = None
+        for row in rows:
+            if prev_method is not None and row['method'] != prev_method:
+                lines.append("-" * 92)
+            lines.append(
+                f"{row['method']:<10} {row['stage']:<18} "
+                f"{row['time_s']:>12.2f} {row['peak_memory_gb']:>14.2f} "
+                f"{row['load_gb_s']:>14.2f} {row['method_load_gb_s']:>14.2f}"
+            )
+            prev_method = row['method']
+        lines.append("=" * 92)
+        return "\n".join(lines)
+
+    def format_latex_table(self, caption=None) -> str:
+        rows = self.get_averaged_rows()
+        if caption is None:
+            caption = (
+                "Memory profile by stage. Memory reports peak GPU memory within a stage. "
+                "Method Load subtracts the shared memory floor integrated over the stage duration. "
+                "The TCGU profile excludes its one-time pre-condensation stage."
+            )
+        lines = [
+            "\\begin{table}[!t]",
+            "  \\centering",
+            f"  \\caption{{{caption}}}",
+            "  \\label{tb:memory_stage}",
+            "  \\resizebox{\\linewidth}{!}{%",
+            "  \\begin{tabular}{l l cccc}",
+            "    \\toprule",
+            "    \\textbf{Method} & \\textbf{Stage} & \\makecell{\\textbf{Time (s)}} & "
+            "\\makecell{\\textbf{Memory (GB)}} & \\makecell{\\textbf{Load (GB$\\cdot$s)}} & "
+            "\\makecell{\\textbf{Method Load (GB$\\cdot$s)}} \\\\",
+            "    \\midrule",
+        ]
+        methods_order = []
+        grouped = {}
+        for row in rows:
+            if row['method'] not in grouped:
+                methods_order.append(row['method'])
+                grouped[row['method']] = []
+            grouped[row['method']].append(row)
+
+        for m_idx, method in enumerate(methods_order):
+            m_rows = grouped[method]
+            if m_idx > 0:
+                lines.append("    \\midrule")
+            lines.append(f"    \\multirow{{{len(m_rows)}}}{{*}}{{{method}}}")
+            for row in m_rows:
+                stage_tex = row['stage'].replace('Fisher on G', 'Fisher on $\\mathcal{G}$')
+                lines.append(
+                    f"      & {stage_tex} & {row['time_s']:.2f} & {row['peak_memory_gb']:.2f} "
+                    f"& {row['load_gb_s']:.2f} & {row['method_load_gb_s']:.2f} \\\\"
+                )
+
+        lines.extend([
+            "    \\bottomrule",
+            "  \\end{tabular}%",
+            "  }",
+            "\\end{table}",
+        ])
+        return "\n".join(lines)
+
+    def save_to_csv(self, output_path: str) -> str:
+        import csv
+        import os
+
+        os.makedirs(os.path.dirname(output_path) if os.path.dirname(output_path) else '.', exist_ok=True)
+        rows = self.get_averaged_rows()
+        floor_gb = self.average_floor_gb()
+        with open(output_path, 'w', newline='', encoding='utf-8') as file:
+            writer = csv.writer(file)
+            writer.writerow([
+                'Method', 'Stage', 'Time_s', 'Peak_Memory_GB',
+                'Load_GB_s', 'Method_Load_GB_s', 'Shared_Floor_GB',
+            ])
+            for row in rows:
+                writer.writerow([
+                    row['method'],
+                    row['stage'],
+                    f"{row['time_s']:.6f}",
+                    f"{row['peak_memory_gb']:.6f}",
+                    f"{row['load_gb_s']:.6f}",
+                    f"{row['method_load_gb_s']:.6f}",
+                    f"{floor_gb:.6f}",
+                ])
+        return output_path

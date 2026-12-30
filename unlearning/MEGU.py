@@ -1,3 +1,4 @@
+import copy
 import time
 import torch
 import torch.nn as nn
@@ -156,58 +157,39 @@ class MEGU:
         return self._cs.smooth(y_soft, preds[train_mask], train_mask, edge_index)
 
     def unlearn(self, original_model, data, num_classes, num_features,
-                unlearn_nodes=None, unlearn_edges=None):
+                unlearn_nodes=None, unlearn_edges=None, original_data=None):
         start_time = time.time()
 
-        data = data.to(self.device)
-        x, edge_index, y = data.x, data.edge_index, data.y
-        train_mask = data.train_mask
-        train_indices = torch.where(train_mask)[0].cpu().numpy()
-        self._edge_index = data.edge_index
+        working_model = copy.deepcopy(original_model).to(self.device)
+        source_data = original_data.to(self.device) if original_data is not None else data.to(self.device)
+        unlearned_data = data.to(self.device)
 
-        edge_index_np = data.edge_index.cpu().numpy()
-        unique_indices = np.where(edge_index_np[0] < edge_index_np[1])[0]
-        unique_edge_index = edge_index_np[:, unique_indices]
-        num_edges_total = edge_index_np.shape[1]
+        x = source_data.x
+        edge_index = source_data.edge_index
+        edge_index_unlearn = unlearned_data.edge_index
+        train_mask = source_data.train_mask
+        self._edge_index = edge_index
 
         unlearn_task = self.args.unlearning_task
-        unlearn_ratio = float(self.args.unlearning_ratio)
-
-        if unlearn_task == 'node':
-            target_size = max(1, int(len(train_indices) * unlearn_ratio))
-            target_size = min(target_size, len(train_indices))
-            unique_nodes = np.random.choice(len(train_indices), target_size, replace=False)
-            real_unlearn_nodes = train_indices[unique_nodes]
-            self.temp_node = torch.as_tensor(real_unlearn_nodes, dtype=torch.long, device=self.device)
-            delete_mask = (
-                np.isin(unique_edge_index[0], real_unlearn_nodes)
-                | np.isin(unique_edge_index[1], real_unlearn_nodes)
-            )
-            remain_indices = unique_indices[~delete_mask]
+        if unlearn_task == 'node' and unlearn_nodes is not None and unlearn_nodes.numel() > 0:
+            self.temp_node = torch.unique(unlearn_nodes.to(self.device).long())
+        elif unlearn_edges is not None and unlearn_edges.size(1) > 0:
+            self.temp_node = torch.unique(unlearn_edges.to(self.device).long().flatten())
         else:
-            remove_indices = np.random.choice(
-                unique_indices, max(1, int(unique_indices.shape[0] * unlearn_ratio)), replace=False)
-            remain_indices = np.setdiff1d(unique_indices, remove_indices)
-
-        if unlearn_task == 'edge' and remain_indices.size > 0:
-            unique_encode = unique_edge_index[0] * num_edges_total * 2 + unique_edge_index[1]
-            unique_encode_not = edge_index_np[1] * num_edges_total * 2 + edge_index_np[0]
-            sort_indices = np.argsort(unique_encode_not)
-            pos = np.searchsorted(unique_encode_not, unique_encode, sorter=sort_indices)
-            valid = unique_encode_not[sort_indices[pos]] == unique_encode
-            remain_indices_not = unique_indices[sort_indices[pos[valid]]]
-            remain_indices = np.union1d(remain_indices, remain_indices_not)
-
-        edge_index_unlearn = torch.from_numpy(edge_index_np[:, remain_indices]).long().to(self.device)
+            train_indices = torch.where(train_mask)[0]
+            target_size = max(1, int(len(train_indices) * float(self.args.unlearning_ratio)))
+            perm = torch.randperm(len(train_indices), device=self.device)[:target_size]
+            self.temp_node = train_indices[perm]
 
         adj = sparse_mx_to_torch_sparse_tensor(
             normalize_adj(to_scipy_sparse_matrix(edge_index.cpu()))).to(self.device)
         self.neighbor_nodes_mask = self.select_high_influence_nodes(
-            x, adj, self.temp_node, data.num_nodes).to(self.device)
+            x, adj, self.temp_node, source_data.num_nodes).to(self.device)
 
-        operator = GATE(num_classes).to(self.device)
+        out_dim = getattr(working_model, 'output_dim', num_classes)
+        operator = GATE(out_dim).to(self.device)
         optimizer = torch.optim.SGD(
-            [{'params': original_model.parameters()}, {'params': operator.parameters()}],
+            [{'params': working_model.parameters()}, {'params': operator.parameters()}],
             lr=self.unlearn_lr)
 
         self._cs = CorrectAndSmooth(
@@ -215,17 +197,17 @@ class MEGU:
             num_smoothing_layers=self.num_smoothing_layers, smoothing_alpha=self.alpha2,
             autoscale=False, scale=1.)
 
-        original_model.eval()
+        working_model.eval()
         with torch.no_grad():
-            preds_logits = original_model(x, edge_index)
-            preds = torch.argmax(preds_logits, dim=1).type_as(y)
+            preds_logits = working_model(x, edge_index)
+            preds = torch.argmax(preds_logits, dim=1).long()
 
         for epoch in range(self.num_epochs):
-            original_model.train()
+            working_model.train()
             operator.train()
             optimizer.zero_grad()
 
-            out_ori = original_model(x, edge_index_unlearn)
+            out_ori = working_model(x, edge_index_unlearn)
             out = operator(out_ori)
 
             temp_idx = self.temp_node.long()
@@ -233,34 +215,38 @@ class MEGU:
                       F.cross_entropy(out[temp_idx], preds[temp_idx]))
 
             neighbor_nodes = torch.where(self.neighbor_nodes_mask)[0]
-            loss_r = (criterionKD(out[neighbor_nodes], out_ori[neighbor_nodes], self.T) +
-                      F.cross_entropy(out_ori[neighbor_nodes], preds[neighbor_nodes]))
+            if neighbor_nodes.numel() > 0:
+                loss_r = (criterionKD(out[neighbor_nodes], out_ori[neighbor_nodes], self.T) +
+                          F.cross_entropy(out_ori[neighbor_nodes], preds[neighbor_nodes]))
+            else:
+                loss_r = torch.tensor(0.0, device=self.device)
 
             loss = self.kappa * loss_u + loss_r
             loss.backward()
             optimizer.step()
 
-        original_model.eval()
-        with torch.no_grad():
-            test_out = original_model(x, edge_index_unlearn)
-
-        y_soft = self.correct_and_smooth(F.softmax(test_out, dim=-1), preds, train_mask, edge_index_unlearn)
-
+        working_model.eval()
         unlearn_time = time.time() - start_time
         logger.info(f"MEGU completed in {unlearn_time:.4f}s")
 
-        final_model = MEGUModelWrapper(original_model, operator, self.correct_and_smooth,
-                                       preds, train_mask, edge_index_unlearn)
+        if self.args.downstream_task == 'link':
+            return working_model, unlearn_time
+
+        final_model = MEGUModelWrapper(
+            working_model, operator, self.correct_and_smooth,
+            preds, train_mask, edge_index_unlearn
+        )
         return final_model, unlearn_time
 
     @staticmethod
     def count_adjusted_parameters(args, *, num_features, num_classes, trained_model=None):
-        """MEGU jointly optimizes the base model and a `GATE(num_classes)` operator."""
+        """MEGU jointly optimizes the base model and a `GATE(out_dim)` operator."""
         from train import get_model as _get_model
         base = trained_model if trained_model is not None else _get_model(
             args.model, num_features, args.hidden_dim, num_classes, args
         )
-        module_params = num_classes * num_classes + num_classes
+        out_dim = getattr(base, 'output_dim', num_classes)
+        module_params = out_dim * out_dim + out_dim
         return ParameterBreakdown(
             'MEGU',
             base_params=count_model_parameters(base),

@@ -62,36 +62,72 @@ def evaluate_node_classification(model, data, mask, device):
     }
 
 
-def evaluate_link_prediction(model, data, device, test_ratio=0.2):
+def build_link_evaluation_samples(data, test_ratio=0.2, seed=42):
+    """Construct shared link-prediction evaluation samples for paired runs.
+
+    Matches Sec. 5.1.7: within each run, all methods share the same evaluation
+    samples so stochastic negative sampling does not confound comparisons.
+    """
+    cpu_state = torch.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+        all_edges, all_labels = prepare_link_prediction_data(data)
+        num_edges = all_edges.size(1)
+        test_size = max(1, int(num_edges * test_ratio))
+        perm = torch.randperm(num_edges)
+        test_edges = all_edges[:, perm[:test_size]]
+        test_labels = all_labels[perm[:test_size]]
+    finally:
+        torch.set_rng_state(cpu_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+    return test_edges, test_labels
+
+
+def evaluate_link_prediction(model, data, device, test_ratio=0.2,
+                             eval_edges=None, eval_labels=None, seed=None):
     """Evaluate link prediction performance."""
     model.eval()
     data = data.to(device)
-    
-    all_edges, all_labels = prepare_link_prediction_data(data)
-    all_edges = all_edges.to(device)
-    all_labels = all_labels.to(device)
-    
-    num_edges = all_edges.size(1)
-    test_size = int(num_edges * test_ratio)
-    perm = torch.randperm(num_edges, device=device)
-    
-    test_edges = all_edges[:, perm[:test_size]]
-    test_labels = all_labels[perm[:test_size]]
-    
+
+    if eval_edges is not None and eval_labels is not None:
+        test_edges = eval_edges.to(device)
+        test_labels = eval_labels.to(device)
+    elif seed is not None:
+        test_edges, test_labels = build_link_evaluation_samples(
+            data, test_ratio=test_ratio, seed=seed
+        )
+        test_edges = test_edges.to(device)
+        test_labels = test_labels.to(device)
+    else:
+        all_edges, all_labels = prepare_link_prediction_data(data)
+        all_edges = all_edges.to(device)
+        all_labels = all_labels.to(device)
+
+        num_edges = all_edges.size(1)
+        test_size = int(num_edges * test_ratio)
+        perm = torch.randperm(num_edges, device=device)
+
+        test_edges = all_edges[:, perm[:test_size]]
+        test_labels = all_labels[perm[:test_size]]
+
     with torch.no_grad():
         z = model(data.x, data.edge_index)
         edge_scores = (z[test_edges[0]] * z[test_edges[1]]).sum(dim=1)
         edge_probs = torch.sigmoid(edge_scores)
-        
+
         y_true = test_labels.cpu().numpy()
         y_prob = edge_probs.cpu().numpy()
         y_pred = (y_prob > 0.5).astype(int)
-        
+
         accuracy = accuracy_score(y_true, y_pred)
         auc = roc_auc_score(y_true, y_prob)
         macro_f1 = f1_score(y_true, y_pred, average='macro')
         micro_f1 = f1_score(y_true, y_pred, average='micro')
-    
+
     return {
         'accuracy': accuracy,
         'auc': auc,
@@ -241,7 +277,8 @@ def edge_membership_inference_attack(target_model, data, unlearn_edges, remainin
 
         if remaining_edges is not None and remaining_edges.size(1) > 0:
             num_sample = min(len(unlearn_labels), remaining_edges.size(1))
-            sample_idx = torch.randperm(remaining_edges.size(1))[:num_sample]
+            generator = torch.Generator().manual_seed(mia_seed)
+            sample_idx = torch.randperm(remaining_edges.size(1), generator=generator)[:num_sample]
             sampled_edges = remaining_edges[:, sample_idx]
 
             remaining_features = _extract_edge_features(sampled_edges.to(device), target_embeddings)
@@ -255,44 +292,65 @@ def edge_membership_inference_attack(target_model, data, unlearn_edges, remainin
 
 
 def _train_mia_classifier(all_features, all_labels, random_state=42):
-    """Train logistic regression classifier for MIA evaluation."""
+    """Train logistic regression classifier for MIA evaluation.
+
+    Converts raw ROC-AUC to MI-AUC = max(AUC, 1 - AUC) as defined in Sec. 5.1.6
+    (bounded below by 0.5; closer to 0.5 indicates stronger unlearning).
+    """
     if len(np.unique(all_labels)) < 2 or len(all_labels) < 10:
-        return {'mia_auc': 0.5, 'mia_acc': 0.5}
-    
+        return {'mi_auc': 0.5, 'mia_auc': 0.5, 'mia_auc_raw': 0.5, 'mia_acc': 0.5}
+
     all_features = np.nan_to_num(all_features, nan=0.0, posinf=1e6, neginf=-1e6)
-    
+
     if not np.all(np.isfinite(all_features)):
         logger.warning("Feature matrix contains non-finite values, returning default MIA results")
-        return {'mia_auc': 0.5, 'mia_acc': 0.5}
-    
+        return {'mi_auc': 0.5, 'mia_auc': 0.5, 'mia_auc_raw': 0.5, 'mia_acc': 0.5}
+
     X_train, X_test, y_train, y_test = train_test_split(
         all_features, all_labels, test_size=0.3, random_state=random_state, stratify=all_labels
     )
-    
+
     mia_classifier = LogisticRegression(random_state=random_state, max_iter=1000)
     mia_classifier.fit(X_train, y_train)
-    
+
     y_pred_proba = mia_classifier.predict_proba(X_test)[:, 1]
     y_pred = mia_classifier.predict(X_test)
-    
-    mia_auc = roc_auc_score(y_test, y_pred_proba)
-    mia_acc = accuracy_score(y_test, y_pred)
-    
-    return {'mia_auc': mia_auc, 'mia_acc': mia_acc}
+
+    raw_auc = float(roc_auc_score(y_test, y_pred_proba))
+    mi_auc = max(raw_auc, 1.0 - raw_auc)
+    mia_acc = float(accuracy_score(y_test, y_pred))
+
+    return {
+        'mi_auc': mi_auc,
+        'mia_auc': mi_auc,
+        'mia_auc_raw': raw_auc,
+        'mia_acc': mia_acc,
+    }
 
 
 def evaluate_model(model, data, args, device, unlearn_nodes=None, remaining_nodes=None,
-                  unlearn_edges=None, remaining_edges=None):
+                   unlearn_edges=None, remaining_edges=None, split='test',
+                   eval_edges=None, eval_labels=None):
     """Comprehensive model evaluation: task performance + MIA."""
     results = {}
 
     if args.downstream_task == 'node':
-        logger.info("Evaluating node classification...")
-        node_results = evaluate_node_classification(model, data, data.test_mask, device)
+        logger.info(f"Evaluating node classification ({split} split)...")
+        mask = data.val_mask if split == 'val' else data.test_mask
+        node_results = evaluate_node_classification(model, data, mask, device)
         results.update(node_results)
     else:
-        logger.info("Evaluating link prediction...")
-        link_results = evaluate_link_prediction(model, data, device)
+        logger.info(f"Evaluating link prediction ({split} split)...")
+        eval_seed = args.seed if split == 'test' else args.seed + 10007
+        link_results = evaluate_link_prediction(
+            model,
+            data,
+            device,
+            test_ratio=getattr(args, 'test_size', 0.2),
+            eval_edges=eval_edges,
+            eval_labels=eval_labels,
+            seed=eval_seed,
+        )
         results.update(link_results)
 
     logger.info("Running membership inference attack...")
@@ -305,7 +363,7 @@ def evaluate_model(model, data, args, device, unlearn_nodes=None, remaining_node
             model, data, unlearn_edges, remaining_edges, device, mia_seed=args.seed
         )
     else:
-        mia_results = {'mia_auc': 0.5, 'mia_acc': 0.5}
+        mia_results = {'mi_auc': 0.5, 'mia_auc': 0.5, 'mia_auc_raw': 0.5, 'mia_acc': 0.5}
     results.update(mia_results)
 
     return results
